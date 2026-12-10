@@ -354,10 +354,16 @@ function match_multiple(
                     new_col[m] = col_data[idx]
                 else
                     if eltype(col_data) <: Real
-                        new_col[m] = -99.0
+                        new_col = fill(-99.0, n_matches)
+                        for m in 1:n_matches
+                            idx = matched_indices[m]
+                            idx > 0 && (new_col[m] = Float64(col_data[idx]))
+                        end
                     else
-                        new_col[m] = missing
-                    end
+                        new_col = fill("", n_matches)
+                        for m in 1:n_matches
+                            idx = matched_indices[m]
+                            idx > 0 && (new_col[m] = string(col_data[idx]))
                 end
             end
             out_df[!, Symbol(out_col_name)] = new_col
@@ -422,11 +428,15 @@ end
 Writes a DataFrame catalog to a FITS table file with DATE and ANALYSIS header cards.
 """
 function wraptable2fits(df::DataFrame, filename::String, extname::String="MATCHED")
+    colnames = String.(names(df))
+    coldata = [df[!, c] for c in names(df)]
+    hdr = FITSHeader(
+        ["DATE", "ANALYSIS"],
+        [string(Dates.now()), "NWAY matching"],
+        ["Creation date", "Analysis software"]
+    )
     FITS(filename, "w") do f
-        write(f, df; name=extname)
-        header = read_header(f[2])
-        header["DATE"] = string(Dates.now())
-        header["ANALYSIS"] = "NWAY matching"
+        write(f, colnames, coldata; hdutype=TableHDU, name=extname, header=hdr)
     end
     return filename
 end
@@ -716,7 +726,7 @@ function log_bf_elliptical(separations_ra, separations_dec, pos_errors)
     error_matrices = [make_invcovmatrix(si, sj, rho) for (si, sj, rho) in pos_errors]
     circ_pos_errors = [sqrt.((si.^2 .+ sj.^2) ./ 2.0) for (si, sj, rho) in pos_errors]
 
-    new_separations = Matrix{Any}(undef, n_cats, n_cats)
+    new_separations = Matrix{Vector{Float64}}(undef, n_cats, n_cats)
 
     for i in 1:n_cats
         for j in 1:n_cats
@@ -784,8 +794,8 @@ Creates step/linear interpolation function for magnitude/property biasing.
 """
 function fitfunc_histogram(bin_mag::AbstractVector, hist_sel::AbstractVector, hist_all::AbstractVector)
     bin_n = ratio(hist_sel, hist_all)
-    itp = linear_interpolation(bin_mag[1:end-1], bin_n, extrapolation_bc = Flat())
-    return itp
+    vals = vcat(bin_n, bin_n[end])
+    return constant_interpolation(bin_mag, vals; extrapolation_bc = NaN)
 end
 
 """
@@ -868,6 +878,457 @@ function plot_fit(bin_mag::AbstractVector, hist_sel::AbstractVector, hist_all::A
     hist_n = ratio(hist_sel, hist_all)
     fit_vals = func.(mags)
     return (mags=mags, hist_n=hist_n, fit_vals=fit_vals)
+end
+
+# ==============================================================================
+# NWAY DRIVER & BAYESIAN MULTI-WAY MATCHING (from nway.md)
+# ==============================================================================
+
+"""
+    make_errors_table_matrix(tables, merged_table, table_names, pos_errors, match_radius_deg)
+
+Parses fixed positional errors (e.g. `"0.5"`) or column specifiers (`":Pos_error"`,
+`":ra_err:dec_err"`, `":maj:min:pa"`) and returns `(errors, simple_errors)`.
+"""
+function make_errors_table_matrix(
+    tables::Vector{<:DataFrame},
+    merged_table::DataFrame,
+    table_names::Vector{String},
+    pos_errors::Vector{String},
+    match_radius_deg::Real
+)
+    symmetric = true
+    rotated = false
+    errors = Vector{Tuple{Vector{Float64}, Vector{Float64}, Vector{Float64}}}()
+    n_rows = nrow(merged_table)
+
+    for (ti, (tname, pos_err)) in enumerate(zip(table_names, pos_errors))
+        if !startswith(pos_err, ":")
+            val = parse(Float64, pos_err)
+            if val > match_radius_deg * 3600.0
+                @warn "Given separation error for '$tname' ($val\") > match radius!"
+            end
+            err_vec = fill(val, n_rows)
+            push!(errors, (err_vec, err_vec, zeros(Float64, n_rows)))
+            continue
+        end
+
+        keys = split(pos_err[2:end], ":")
+        @assert length(keys) <= 3 "Invalid column specifier: $pos_err"
+
+        if length(keys) == 3
+            rotated = true
+            in_ra  = Float64.(tables[ti][!, keys])
+            in_dec = Float64.(tables[ti][!, keys])
+            in_pa  = (Float64.(tables[ti][!, keys]) .- 90.0) .* (pi / 180.0)
+
+            t_ra  = Float64.(merged_table[!, Symbol("$(tname)_$(keys)")])
+            t_dec = Float64.(merged_table[!, Symbol("$(tname)_$(keys)")])
+            t_pa  = (Float64.(merged_table[!, Symbol("$(tname)_$(keys)")]) .- 90.0) .* (pi / 180.0)
+
+            in_ra, in_dec, _ = convert_from_ellipse(in_ra, in_dec, in_pa)
+            t_ra, t_dec, t_rho = convert_from_ellipse(t_ra, t_dec, t_pa)
+        elseif length(keys) == 2
+            symmetric = false
+            in_ra  = Float64.(tables[ti][!, keys])
+            in_dec = Float64.(tables[ti][!, keys])
+
+            t_ra  = Float64.(merged_table[!, Symbol("$(tname)_$(keys)")])
+            t_dec = Float64.(merged_table[!, Symbol("$(tname)_$(keys)")])
+            t_rho = zeros(Float64, n_rows)
+        else
+            in_ra  = Float64.(tables[ti][!, keys])
+            in_dec = in_ra
+
+            t_ra  = Float64.(merged_table[!, Symbol("$(tname)_$(keys)")])
+            t_dec = t_ra
+            t_rho = zeros(Float64, n_rows)
+        end
+
+        if minimum(in_ra) <= 0 || minimum(in_dec) <= 0
+            @warn "Some separation errors in '$tname' are <= 0!"
+        end
+        push!(errors, (t_ra, t_dec, t_rho))
+    end
+
+    return errors, (!rotated) && symmetric
+end
+
+"""
+    make_separation_table_matrix(prefix, table, table_names; suffix="")
+
+Builds an N x N matrix of separation vectors from `merged_table` columns.
+"""
+function make_separation_table_matrix(
+    table::DataFrame,
+    table_names::Vector{String};
+    suffix::String = ""
+)
+    n_cats = length(table_names)
+    n_rows = nrow(table)
+    seps = Matrix{Vector{Float64}}(undef, n_cats, n_cats)
+
+    for ti in 1:n_cats, tj in 1:n_cats
+        if ti < tj
+            col_sym = Symbol("Separation_$(table_names[tj])_$(table_names[ti])$(suffix)")
+            @assert hasproperty(table, col_sym) "Separation column '$col_sym' not found in merged table."
+            seps[ti, tj] = Float64.(table[!, col_sym])
+        else
+            seps[ti, tj] = fill(NaN, n_rows)
+        end
+    end
+    return seps
+end
+
+"""
+    compute_source_densities(tables, sky_areas)
+
+Computes all-sky extrapolated source densities `source_densities` and `source_densities_plus`
+from catalog sizes and `sky_areas` (in square degrees).
+"""
+function compute_source_densities(tables::Vector{<:DataFrame}, sky_areas::Vector{<:Real})
+    area_total = 4.0 * pi * (180.0 / pi)^2
+    n_cats = length(tables)
+    densities = Vector{Float64}(undef, n_cats)
+    densities_plus = Vector{Float64}(undef, n_cats)
+
+    for i in 1:n_cats
+        n = nrow(tables[i])
+        densities[i] = n / sky_areas[i] * area_total
+        densities_plus[i] = (n + 1) / sky_areas[i] * area_total
+    end
+    densities_plus = densities
+    return densities, densities_plus
+end
+
+"""
+    correct_unrelated_associations!(log_bf, ncat, ncats, separations, separations_ra, separations_dec,
+                                    errors, simple_errors, primary_id_col, primary_groups,
+                                    source_densities, source_densities_plus)
+
+Applies the NWAY correction for unrelated associations when `ncat <= ncats - 2`.
+"""
+function correct_unrelated_associations!(
+    log_bf::Vector{Float64},
+    ncat::Vector{Int},
+    ncats::Int,
+    separations::Matrix{Vector{Float64}},
+    separations_ra,
+    separations_dec,
+    errors,
+    simple_errors::Bool,
+    primary_id_col::AbstractVector,
+    primary_groups::Dict{Any, Vector{Int}},
+    source_densities::Vector{Float64},
+    source_densities_plus::Vector{Float64}
+)
+    candidates = findall(<=(ncats - 2), ncat)
+    isempty(candidates) && return log_bf
+
+    for i in candidates
+        missing_cats = [k for k in 2:ncats if isnan(separations[1, k][i])]
+        pid = primary_id_col[i]
+        best_logpost = 0.0
+
+        for j in primary_groups[pid]
+            ncat[j] > 2 || continue
+            augmented_cats = [k for k in missing_cats if !isnan(separations[1, k][j])]
+            n_aug = length(augmented_cats)
+            n_aug >= 2 || continue
+
+            prior_j = source_densities[augmented_cats] / prod(source_densities_plus[augmented_cats])
+
+            if simple_errors
+                errs_sel = [Float64[errors[k][j]] for k in augmented_cats]
+                seps_sel = Matrix{Vector{Float64}}(undef, n_aug, n_aug)
+                for a in 1:n_aug, b in 1:n_aug
+                    seps_sel[a, b] = a < b ? [separations[augmented_cats[a], augmented_cats[b]][j]] : [NaN]
+                end
+                log_bf_j = log_bf(seps_sel, errs_sel)
+            else
+                errs_sel = [([errors[k][j]], [errors[k][j]], [errors[k][j]]) for k in augmented_cats]
+                seps_ra_sel = Matrix{Vector{Float64}}(undef, n_aug, n_aug)
+                seps_dec_sel = Matrix{Vector{Float64}}(undef, n_aug, n_aug)
+                for a in 1:n_aug, b in 1:n_aug
+                    if a < b
+                        seps_ra_sel[a, b]  = [separations_ra[augmented_cats[a], augmented_cats[b]][j]]
+                        seps_dec_sel[a, b] = [separations_dec[augmented_cats[a], augmented_cats[b]][j]]
+                    else
+                        seps_ra_sel[a, b]  = [NaN]
+                        seps_dec_sel[a, b] = [NaN]
+                    end
+                end
+                log_bf_j = log_bf_elliptical(seps_ra_sel, seps_dec_sel, errs_sel)
+            end
+
+            logpost_j = unnormalised_log_posterior(prior_j, log_bf_j, n_aug)
+            if logpost_j > best_logpost
+                best_logpost = logpost_j
+            end
+        end
+
+        if best_logpost > 0.0
+            log_bf[i] += best_logpost
+        end
+    end
+    return log_bf
+end
+
+"""
+    compute_group_posteriors!(table, primary_id_col, primary_groups, prior, total_log_bf, ncat;
+                              acceptable_prob=0.5)
+
+Computes `p_single`, `p_any`, `p_i`, and `match_flag` across primary-ID groups.
+"""
+function compute_group_posteriors!(
+    table::DataFrame,
+    primary_id_col::AbstractVector,
+    primary_groups::Dict{Any, Vector{Int}},
+    prior::Vector{Float64},
+    total_log_bf::Vector{Float64},
+    ncat::Vector{Int};
+    acceptable_prob::Float64 = 0.5
+)
+    n_rows = nrow(table)
+    p_single = posterior.(prior, total_log_bf)
+    log_post_weight = unnormalised_log_posterior.(prior, total_log_bf, ncat)
+
+    p_any = zeros(Float64, n_rows)
+    p_i = zeros(Float64, n_rows)
+    match_flag = zeros(Int, n_rows)
+
+    for (_, idxs) in primary_groups
+        values = copy(log_post_weight[idxs])
+        offset = maximum(values)
+        bfsum = log10(sum(10.0 .^ (values .- offset))) + offset
+
+        if length(values) > 1
+            offset1 = maximum(values[2:end])
+            bfsum1 = log10(sum(10.0 .^ (values[2:end] .- offset1))) + offset1
+        else
+            bfsum1 = 0.0
+        end
+
+        p_none = values
+        group_p_any = 1.0 - 10.0^(p_none - bfsum)
+
+        values = bfsum1
+        group_p_i = 10.0 .^ (values .- bfsum1)
+        group_p_i = 0.0
+
+        p_any[idxs] .= group_p_any
+        p_i[idxs] .= group_p_i
+
+        best_val = maximum(group_p_i)
+        flags = [val == best_val ? 1 : (val > acceptable_prob * best_val ? 2 : 0) for val in group_p_i]
+        match_flag[idxs] .= flags
+    end
+
+    table[!, :p_single] = p_single
+    table[!, :p_any] = p_any
+    table[!, :p_i] = p_i
+    table[!, :match_flag] = match_flag
+    return table
+end
+
+"""
+    run_nway(tables, table_names, pos_errors, sky_areas, radius_arcsec;
+             prior_completeness=1.0, consider_unrelated_associations=true,
+             mag_specs=[], mag_radius=nothing, mag_exclude_radius=nothing,
+             mag_auto_minprob=0.9, acceptable_prob=0.5, min_prob=0.0,
+             pairwise_errs=[], logger=SimpleNwayLogger())
+
+End-to-end Julia translation of `nway.py`. Returns `(matched_df, header_dict)`.
+"""
+function run_nway(
+    tables::Vector{<:DataFrame},
+    table_names::Vector{String},
+    pos_errors::Vector{String},
+    sky_areas::Vector{<:Real},
+    radius_arcsec::Real;
+    prior_completeness::Union{Real, Vector{<:Real}} = 1.0,
+    consider_unrelated_associations::Bool = true,
+    mag_specs::Vector{Tuple{String, String, String}} = Tuple{String, String, String}[],
+    mag_radius::Union{Nothing, Real} = nothing,
+    mag_exclude_radius::Union{Nothing, Real} = nothing,
+    mag_auto_minprob::Float64 = 0.9,
+    acceptable_prob::Float64 = 0.5,
+    min_prob::Float64 = 0.0,
+    pairwise_errs::Vector = [],
+    logger = SimpleNwayLogger()
+)
+    n_cats = length(tables)
+    match_radius_deg = radius_arcsec / 3600.0
+    source_densities, source_densities_plus = compute_source_densities(tables, sky_areas)
+
+    comp_vec = if prior_completeness isa Real
+        vcat([1.0], fill(Float64(prior_completeness)^(1.0 / (n_cats - 1)), n_cats - 1))
+    else
+        vcat([1.0], Float64.(prior_completeness))
+    end
+
+    # Check if errors are simple circular
+    simple_errors_hint = all(e -> !startswith(e, ":") || length(split(e[2:end], ":")) == 1, pos_errors)
+
+    raw_matches, table, match_header = match_multiple(
+        tables, table_names, match_radius_deg;
+        circular = simple_errors_hint,
+        pairwise_errs = pairwise_errs,
+        logger = logger
+    )
+    @assert nrow(table) > 0 "No matches found within $radius_arcsec arcsec."
+
+    errors, simple_errors = make_errors_table_matrix(tables, table, table_names, pos_errors, match_radius_deg)
+    if simple_errors
+        errors = [e_ra for (e_ra, _, _) in errors]
+    end
+
+    separations = make_separation_table_matrix(table, table_names)
+    separations_ra  = simple_errors ? nothing : make_separation_table_matrix(table, table_names; suffix="_ra")
+    separations_dec = simple_errors ? nothing : make_separation_table_matrix(table, table_names; suffix="_dec")
+
+    primary_id_key = get_tablekeys(tables, "ID", table_names)
+    @assert length(unique(tables[!, primary_id_key])) == nrow(tables) "Duplicate IDs in primary catalog."
+    merged_pid_sym = Symbol("$(table_names)_$(primary_id_key)")
+    primary_id_col = table[!, merged_pid_sym]
+
+    primary_groups = Dict{Any, Vector{Int}}()
+    for (idx, pid) in enumerate(primary_id_col)
+        push!(get!(primary_groups, pid, Int[]), idx)
+    end
+
+    n_rows = nrow(table)
+    log_bf_vec = fill(NaN, n_rows)
+    prior_vec = fill(NaN, n_rows)
+
+    for case_idx in 0:(2^(n_cats - 1) - 1)
+        table_mask = vcat([true], [((case_idx >> (ti - 1)) & 1) == 0 for ti in 1:(n_cats - 1)])
+        mask = trues(n_rows)
+        for i in 2:n_cats
+            if table_mask[i]
+                mask .&= .!isnan.(separations[1, i])
+            else
+                mask .&= isnan.(separations[1, i])
+            end
+        end
+        any(mask) || continue
+
+        sel_cats = findall(table_mask)
+        n_sel = length(sel_cats)
+        if simple_errors
+            errs_sel = [errors[k][mask] for k in sel_cats]
+            seps_sel = Matrix{Vector{Float64}}(undef, n_sel, n_sel)
+            for a in 1:n_sel, b in 1:n_sel
+                seps_sel[a, b] = a < b ? separations[sel_cats[a], sel_cats[b]][mask] : fill(NaN, count(mask))
+            end
+            log_bf_vec[mask] = log_bf(seps_sel, errs_sel)
+        else
+            errs_sel = [(errors[k][mask], errors[k][mask], errors[k][mask]) for k in sel_cats]
+            seps_ra_sel = Matrix{Vector{Float64}}(undef, n_sel, n_sel)
+            seps_dec_sel = Matrix{Vector{Float64}}(undef, n_sel, n_sel)
+            for a in 1:n_sel, b in 1:n_sel
+                if a < b
+                    seps_ra_sel[a, b]  = separations_ra[sel_cats[a], sel_cats[b]][mask]
+                    seps_dec_sel[a, b] = separations_dec[sel_cats[a], sel_cats[b]][mask]
+                else
+                    seps_ra_sel[a, b]  = fill(NaN, count(mask))
+                    seps_dec_sel[a, b] = fill(NaN, count(mask))
+                end
+            end
+            log_bf_vec[mask] = log_bf_elliptical(seps_ra_sel, seps_dec_sel, errs_sel)
+        end
+
+        prior_vec[mask] .= source_densities * prod(comp_vec[table_mask]) / prod(source_densities_plus[table_mask])
+    end
+
+    table[!, :dist_bayesfactor] = copy(log_bf_vec)
+    ncat = Vector{Int}(table[!, :ncat])
+
+    if consider_unrelated_associations
+        correct_unrelated_associations!(
+            log_bf_vec, ncat, n_cats, separations, separations_ra, separations_dec,
+            errors, simple_errors, primary_id_col, primary_groups,
+            source_densities, source_densities_plus
+        )
+        table[!, :dist_bayesfactor_corrected] = copy(log_bf_vec)
+    end
+
+    post = posterior.(prior_vec, log_bf_vec)
+    table[!, :dist_post] = post
+
+    # Magnitude biasing
+    total_bias_log10 = zeros(Float64, n_rows)
+    mag_excl = mag_exclude_radius === nothing ? mag_radius : mag_exclude_radius
+
+    for (tname, cname, magfile) in mag_specs
+        ti = findfirst(==(tname), table_names)
+        @assert ti !== nothing "Unknown table '$tname' in mag_specs"
+        mag_all = Float64.(tables[ti][!, cname])
+        replace!(mag_all, -99.0 => NaN)
+        mask_all = .!(isnan.(mag_all) .| isinf.(mag_all))
+        res_idx = raw_matches[:, ti]
+        res_defined = res_idx .> 0
+
+        if magfile == "auto"
+            if mag_radius !== nothing
+                sel = (table[!, :Separation_max] .< mag_radius) .& res_defined
+                sel_poss = (table[!, :Separation_max] .< mag_excl) .& res_defined
+                sel_weights = ones(Float64, count(sel))
+            else
+                sel = (post .> mag_auto_minprob) .& res_defined
+                sel_poss = (post .> 0.01) .& res_defined
+                sel_weights = post[sel]
+            end
+
+            rows_sel = res_idx[sel]
+            uniq_pos = unique(i -> rows_sel[i], eachindex(rows_sel))
+            rows = rows_sel[uniq_pos]
+            rows_weights = sel_weights[uniq_pos]
+
+            mag_sel = mag_all[rows]
+            valid_sel = .!(isnan.(mag_sel) .| isinf.(mag_sel))
+
+            mask_others = copy(mask_all)
+            mask_others[unique(res_idx[sel_poss])] .= false
+
+            bins, hist_sel, hist_all = adaptive_histograms(
+                mag_all[mask_others], mag_sel[valid_sel]; weights = rows_weights[valid_sel]
+            )
+        else
+            # Expects 4-column whitespace-delimited file: lo hi selected others
+            data = Matrix{Float64}(undef, 0, 4)
+            open(magfile, "r") do io
+                lines = filter(l -> !isempty(strip(l)) && !startswith(strip(l), "#"), readlines(io))
+                data = reduce(vcat, [parse.(Float64, split(l))' for l in lines])
+            end
+            bins = vcat(data[:, 1], [data[end, 2]])
+            hist_sel = data[:, 3]
+            hist_all = data[:, 4]
+        end
+
+        func = fitfunc_histogram(bins, hist_sel, hist_all)
+        merged_col = Float64.(table[!, Symbol("$(tname)_$(cname)")])
+        replace!(merged_col, -99.0 => NaN)
+        w = log10.(func.(merged_col))
+        w[isnan.(w)] .= 0.0
+        table[!, Symbol("bias_$(tname)_$(cname)")] = 10.0 .^ w
+        total_bias_log10 .+= w
+    end
+
+    total_log_bf = log_bf_vec .+ total_bias_log10
+    compute_group_posteriors!(
+        table, primary_id_col, primary_groups, prior_vec, total_log_bf, ncat;
+        acceptable_prob = acceptable_prob
+    )
+
+    if min_prob > 0.0
+        table = table[table[!, :p_i] .>= min_prob, :]
+    end
+
+    match_header["COL_PRIM"] = string(merged_pid_sym)
+    match_header["COLS_ERR"] = join(["$(t)_$(e)" for (t, e) in zip(table_names, pos_errors)], " ")
+
+    return table, match_header
 end
 
 end # module NWayLib
